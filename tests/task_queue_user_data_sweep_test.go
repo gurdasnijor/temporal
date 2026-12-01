@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	chasmtaskqueuepb "go.temporal.io/server/chasm/lib/taskqueue/gen/taskqueuepb/v1"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/tests/testcore"
@@ -40,30 +42,45 @@ type taskQueueUserDataSweepReport struct {
 		Comparison struct {
 			State              string
 			DifferingFields    []string
-			NamespaceId        string
+			NamespaceID        string
 			ChasmArchetype     string
-			ChasmBusinessId    string
+			ChasmBusinessID    string
 			PartitionWasLoaded bool
 			Chasm              json.RawMessage
 		}
 	}
 }
 
-func runTaskQueueUserDataSweep(t *testing.T, env *testcore.TestEnv, pageSize int) (*taskQueueUserDataSweepReport, error) {
+func runTaskQueueCommand(t *testing.T, env *testcore.TestEnv, args ...string) ([]byte, error) {
 	t.Helper()
 	var out bytes.Buffer
 	err := tdbgtest.NewCliApp(func(params *tdbg.Params) {
 		params.ClientFactory = tdbg.NewClientFactory(tdbg.WithFrontendAddress(env.FrontendGRPCAddress()))
 		params.Writer = &out
 		params.ErrWriter = &out
-	}).RunContext(testcore.NewContext(t.Context()), []string{
-		"tdbg", "taskqueue", "sweep-user-data",
-		"--" + tdbg.FlagNamespace, env.Namespace().String(),
-		"--" + tdbg.FlagPageSize, fmt.Sprint(pageSize),
-	})
+	}).RunContext(testcore.NewContext(t.Context()), append([]string{"tdbg", "taskqueue"}, args...))
+	return out.Bytes(), err
+}
+
+func runTaskQueueUserDataSweep(t *testing.T, env *testcore.TestEnv, pageSize int) (*taskQueueUserDataSweepReport, error) {
+	t.Helper()
+	out, err := runTaskQueueCommand(t, env, "sweep-user-data", "--"+tdbg.FlagNamespace, env.Namespace().String(), "--"+tdbg.FlagPageSize, fmt.Sprint(pageSize))
 	report := &taskQueueUserDataSweepReport{}
-	require.NoError(t, json.Unmarshal(out.Bytes(), report), out.String())
+	require.NoError(t, json.Unmarshal(out, report), string(out))
 	return report, err
+}
+
+func TestTaskQueueUserDataSweepReportsInventoryFailure(t *testing.T) {
+	t.Parallel()
+	env := newTaskQueueUserDataChasmEnv(t, true)
+	out, err := runTaskQueueCommand(t, env, "sweep-user-data", "--"+tdbg.FlagNamespace, env.Namespace().String()+"-absent")
+	require.Error(t, err)
+	var report taskQueueUserDataSweepReport
+	require.NoError(t, json.Unmarshal(out, &report))
+	require.False(t, report.Complete)
+	require.Equal(t, 1, report.Failed)
+	require.NotNil(t, report.Failure)
+	require.Contains(t, report.Failure.Error, "unable to list")
 }
 
 func TestTaskQueueUserDataSweepPopulatesColdFamilies(t *testing.T) {
@@ -144,9 +161,9 @@ func TestTaskQueueUserDataSweepStopsAtMissingUserData(t *testing.T) {
 	require.Contains(t, taskQueues, report.Failure.TaskQueue)
 	comparison := report.Failure.Comparison
 	require.Equal(t, "TASK_QUEUE_USER_DATA_MIGRATION_STATE_MISSING", comparison.State)
-	require.Equal(t, env.NamespaceID().String(), comparison.NamespaceId)
+	require.Equal(t, env.NamespaceID().String(), comparison.NamespaceID)
 	require.Equal(t, "taskQueue.taskQueue", comparison.ChasmArchetype)
-	require.Equal(t, report.Failure.TaskQueue, comparison.ChasmBusinessId)
+	require.Equal(t, report.Failure.TaskQueue, comparison.ChasmBusinessID)
 	require.True(t, comparison.PartitionWasLoaded)
 	require.Empty(t, comparison.Chasm)
 
@@ -198,6 +215,28 @@ func TestTaskQueueUserDataSweepStopsAtStableMismatch(t *testing.T) {
 	protorequire.ProtoEqual(t, chasmBefore, readTaskQueueUserDataFromChasm(t, env, taskQueue))
 }
 
+func TestTaskQueueUserDataSweepDetectsStaleMatchingCache(t *testing.T) {
+	t.Parallel()
+	env := newTaskQueueUserDataChasmEnv(t, true)
+	taskQueue := testvars.New(t).TaskQueue().GetName()
+	updateTaskQueueUserDataConfig(t, env, taskQueue, enumspb.TASK_QUEUE_TYPE_WORKFLOW, 1)
+	db := readTaskQueueUserDataFromDB(t, env, taskQueue)
+	db.Data.PerType[int32(enumspb.TASK_QUEUE_TYPE_WORKFLOW)].FairnessState = enumsspb.FAIRNESS_STATE_V2
+	err := env.GetTestCluster().TestBase().TaskMgr.UpdateTaskQueueUserData(t.Context(), &persistence.UpdateTaskQueueUserDataRequest{
+		NamespaceID: env.NamespaceID().String(),
+		Updates:     map[string]*persistence.SingleTaskQueueUserDataUpdate{taskQueue: {UserData: db}},
+	})
+	require.NoError(t, err)
+	report, err := runTaskQueueUserDataSweep(t, env, 100)
+	require.Error(t, err)
+	require.Equal(t, 1, report.Mismatched)
+	require.True(t, report.Failure.Comparison.PartitionWasLoaded)
+	require.Equal(t, []string{"per_type[1]"}, report.Failure.Comparison.DifferingFields)
+	out, err := runTaskQueueCommand(t, env, "verify-user-data-migration", "--"+tdbg.FlagNamespace, env.Namespace().String(), "--"+tdbg.FlagTaskQueue, taskQueue)
+	require.Error(t, err)
+	require.Contains(t, string(out), "TASK_QUEUE_USER_DATA_MIGRATION_STATE_MISMATCH")
+}
+
 func TestTaskQueueUserDataSweepDuringConcurrentDualWrites(t *testing.T) {
 	t.Parallel()
 	env := newTaskQueueUserDataChasmEnv(t, true)
@@ -208,11 +247,12 @@ func TestTaskQueueUserDataSweepDuringConcurrentDualWrites(t *testing.T) {
 	}
 
 	ctx, cancel := context.WithCancel(testcore.NewContext(t.Context()))
-	writes := make(chan int, len(taskQueues))
+	var writes atomic.Int32
+	writersDone := make(chan struct{}, len(taskQueues))
 	for _, taskQueue := range taskQueues {
 		go func() {
 			count := 0
-			defer func() { writes <- count }()
+			defer func() { writersDone <- struct{}{} }()
 			// Leave a gap between updates: verification needs one legacy version to hold across
 			// its bracketed CHASM read, and the root partition serves no reads during an update.
 			ticker := time.NewTicker(150 * time.Millisecond)
@@ -229,13 +269,18 @@ func TestTaskQueueUserDataSweepDuringConcurrentDualWrites(t *testing.T) {
 				})
 				if err == nil {
 					count++
+					writes.Add(1)
 				}
 			}
 		}()
 	}
 
-	const sweeps = 20
-	for range sweeps {
+	// Sweep until enough writes have landed for the sweeps to have overlapped them.
+	const minSweeps, minWrites = 20, 6
+	deadline := time.Now().Add(30 * time.Second)
+	sweeps := 0
+	for ; sweeps < minSweeps || writes.Load() < minWrites; sweeps++ {
+		require.True(t, time.Now().Before(deadline), "only %d writes landed", writes.Load())
 		report, err := runTaskQueueUserDataSweep(t, env, 1)
 		require.NoError(t, err, "%+v", report.Failure)
 		require.Equal(t, &taskQueueUserDataSweepReport{
@@ -243,12 +288,10 @@ func TestTaskQueueUserDataSweepDuringConcurrentDualWrites(t *testing.T) {
 		}, report)
 	}
 	cancel()
-	totalWrites := 0
 	for range taskQueues {
-		totalWrites += <-writes
+		<-writersDone
 	}
-	t.Logf("%d sweeps ran alongside %d dual writes", sweeps, totalWrites)
-	require.Positive(t, totalWrites)
+	t.Logf("%d sweeps ran alongside %d dual writes", sweeps, writes.Load())
 
 	// The concurrent updates are all in CHASM.
 	for _, taskQueue := range taskQueues {

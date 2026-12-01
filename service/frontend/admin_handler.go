@@ -209,7 +209,7 @@ func NewAdminHandler(
 		matchingClient:             args.matchingClient,
 		chasmRegistry:              args.ChasmRegistry,
 		schedulerClient:            args.SchedulerClient,
-		taskQueueUserDataVerifier:  taskqueuemigration.NewVerifier(args.matchingClient, args.TaskQueueUserDataChasmClient),
+		taskQueueUserDataVerifier:  taskqueuemigration.NewVerifier(args.TaskManager, args.matchingClient, args.TaskQueueUserDataChasmClient),
 	}
 }
 

@@ -23,7 +23,7 @@ type (
 		Loaded int `json:"loaded"`
 		// Verified counts families whose CHASM UserData equals legacy storage.
 		Verified int `json:"verified"`
-		// Failed counts families whose comparison failed for any reason.
+		// Failed counts failed inventory requests and family comparisons.
 		Failed int `json:"failed"`
 		// Mismatched counts the failed families whose CHASM UserData exists but differs.
 		Mismatched int `json:"mismatched"`
@@ -33,8 +33,8 @@ type (
 	}
 
 	taskQueueUserDataSweepFailure struct {
-		TaskQueue string `json:"taskQueue"`
-		// Error is set when the family could not be read; Comparison is set otherwise.
+		TaskQueue string `json:"taskQueue,omitempty"`
+		// Error records inventory and verification failures.
 		Error      string          `json:"error,omitempty"`
 		Comparison json.RawMessage `json:"comparison,omitempty"`
 	}
@@ -57,7 +57,10 @@ func AdminSweepTaskQueueUserData(c *cli.Context, clientFactory ClientFactory) er
 		for {
 			page, err := listTaskQueueUserDataEntries(c, client, namespace, nextPageToken)
 			if err != nil {
-				return fmt.Errorf("unable to list task queue user data entries: %w", err)
+				err = fmt.Errorf("unable to list task queue user data entries: %w", err)
+				report.Failed++
+				report.Failure = &taskQueueUserDataSweepFailure{Error: err.Error()}
+				return err
 			}
 			for _, entry := range page.GetEntries() {
 				report.Scanned++
@@ -160,5 +163,10 @@ func AdminVerifyTaskQueueUserDataMigration(c *cli.Context, clientFactory ClientF
 		return fmt.Errorf("unable to verify task queue user data migration: %w", err)
 	}
 	prettyPrintJSONObject(c, response)
-	return nil
+	switch response.GetState() {
+	case enumsspb.TASK_QUEUE_USER_DATA_MIGRATION_STATE_MATCH, enumsspb.TASK_QUEUE_USER_DATA_MIGRATION_STATE_EMPTY:
+		return nil
+	default:
+		return fmt.Errorf("task queue %q verification failed: %s", taskQueue, response.GetState())
+	}
 }

@@ -5662,7 +5662,7 @@ type VerifyTaskQueueUserDataMigrationResponse struct {
 	State v14.TaskQueueUserDataMigrationState `protobuf:"varint,1,opt,name=state,proto3,enum=temporal.server.api.enums.v1.TaskQueueUserDataMigrationState" json:"state,omitempty"`
 	// Migrated fields that differ, e.g. "per_type[1]" or "clock". Set only for a mismatch.
 	DifferingFields []string `protobuf:"bytes,2,rep,name=differing_fields,json=differingFields,proto3" json:"differing_fields,omitempty"`
-	// Legacy user data as served by the root partition in Matching.
+	// Legacy user data read from persistence.
 	Legacy *VerifyTaskQueueUserDataMigrationResponse_Snapshot `protobuf:"bytes,3,opt,name=legacy,proto3" json:"legacy,omitempty"`
 	// UserData component of the CHASM execution. Unset when the component is missing.
 	Chasm *VerifyTaskQueueUserDataMigrationResponse_Snapshot `protobuf:"bytes,4,opt,name=chasm,proto3" json:"chasm,omitempty"`

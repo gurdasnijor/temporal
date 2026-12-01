@@ -13,6 +13,7 @@ import (
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm/lib/taskqueue/gen/taskqueuepb/v1"
 	"go.temporal.io/server/common"
+	"go.temporal.io/server/common/persistence"
 )
 
 const (
@@ -21,10 +22,10 @@ const (
 )
 
 type (
-	// Verifier compares one task queue family's legacy user data, read through the root
-	// partition in Matching, with the UserData component of its CHASM execution. It only reads:
-	// CHASM is populated by the load that the Matching read triggers.
+	// Verifier compares persisted legacy user data with the family's CHASM UserData child.
+	// Only the normal Matching load populates CHASM.
 	Verifier struct {
+		taskManager    persistence.TaskManager
 		matchingClient matchingservice.MatchingServiceClient
 		chasmClient    taskqueuepb.TaskQueueUserDataServiceClient
 	}
@@ -33,7 +34,7 @@ type (
 	Result struct {
 		State           enumsspb.TaskQueueUserDataMigrationState
 		DifferingFields []string
-		// Legacy is the user data the root partition served. Nil when the family has none.
+		// Legacy is the persisted user data. Nil when the family has none.
 		Legacy *persistencespb.VersionedTaskQueueUserData
 		// Chasm is the CHASM snapshot. Nil when the execution or its UserData component is missing.
 		Chasm *taskqueuepb.GetTaskQueueUserDataResponse
@@ -43,10 +44,11 @@ type (
 )
 
 func NewVerifier(
+	taskManager persistence.TaskManager,
 	matchingClient matchingservice.MatchingServiceClient,
 	chasmClient taskqueuepb.TaskQueueUserDataServiceClient,
 ) *Verifier {
-	return &Verifier{matchingClient: matchingClient, chasmClient: chasmClient}
+	return &Verifier{taskManager: taskManager, matchingClient: matchingClient, chasmClient: chasmClient}
 }
 
 // Verify returns a mismatch or missing result only when it is stable: the same result was seen
@@ -54,7 +56,7 @@ func NewVerifier(
 // returned that version. This keeps a mirror write that is still in flight from being reported
 // as drift. If legacy user data keeps changing, it returns an Unavailable error.
 func (v *Verifier) Verify(ctx context.Context, namespaceID string, taskQueue string) (*Result, error) {
-	wasLoaded, err := v.partitionLoaded(ctx, namespaceID, taskQueue)
+	wasLoaded, err := v.loadPartition(ctx, namespaceID, taskQueue)
 	if err != nil {
 		return nil, err
 	}
@@ -92,7 +94,7 @@ func (v *Verifier) Verify(ctx context.Context, namespaceID string, taskQueue str
 
 // verifyOnce returns nil without an error when legacy user data changed around the CHASM read.
 func (v *Verifier) verifyOnce(ctx context.Context, namespaceID string, taskQueue string) (*Result, error) {
-	before, err := v.readLegacy(ctx, namespaceID, taskQueue, false)
+	before, err := v.readLegacy(ctx, namespaceID, taskQueue)
 	if err != nil {
 		return nil, err
 	}
@@ -105,7 +107,7 @@ func (v *Verifier) verifyOnce(ctx context.Context, namespaceID string, taskQueue
 	} else if err != nil {
 		return nil, err
 	}
-	after, err := v.readLegacy(ctx, namespaceID, taskQueue, false)
+	after, err := v.readLegacy(ctx, namespaceID, taskQueue)
 	if err != nil {
 		return nil, err
 	}
@@ -116,8 +118,6 @@ func (v *Verifier) verifyOnce(ctx context.Context, namespaceID string, taskQueue
 	result := &Result{Legacy: before, Chasm: snapshot}
 	switch {
 	case !HasMigratedData(before.GetData()):
-		// The root partition also returns no user data while it is closing; the retry in Verify
-		// covers that because an empty result is only accepted when it repeats.
 		result.State = enumsspb.TASK_QUEUE_USER_DATA_MIGRATION_STATE_EMPTY
 	case snapshot == nil:
 		result.State = enumsspb.TASK_QUEUE_USER_DATA_MIGRATION_STATE_MISSING
@@ -132,33 +132,33 @@ func (v *Verifier) verifyOnce(ctx context.Context, namespaceID string, taskQueue
 	return result, nil
 }
 
-func (v *Verifier) partitionLoaded(ctx context.Context, namespaceID string, taskQueue string) (bool, error) {
-	_, err := v.readLegacy(ctx, namespaceID, taskQueue, true)
-	if _, ok := errors.AsType[*serviceerror.FailedPrecondition](err); ok {
-		return false, nil
+// A normal Matching load triggers population. Its response may be cached or served
+// from CHASM, so verification reads its legacy baseline directly from persistence.
+func (v *Verifier) loadPartition(ctx context.Context, namespaceID, taskQueue string) (bool, error) {
+	req := &matchingservice.GetTaskQueueUserDataRequest{
+		NamespaceId: namespaceID, TaskQueue: taskQueue, TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW,
+		LastKnownEphemeralDataVersion: -1, OnlyIfLoaded: true,
+	}
+	_, err := v.matchingClient.GetTaskQueueUserData(ctx, req)
+	if _, cold := errors.AsType[*serviceerror.FailedPrecondition](err); cold {
+		req.OnlyIfLoaded = false
+		_, err = v.matchingClient.GetTaskQueueUserData(ctx, req)
+		return false, err
 	}
 	return err == nil, err
 }
 
-// readLegacy reads the family's user data from the workflow root partition, which owns it and
-// returns every task queue type. Unless onlyIfLoaded is set, this loads the partition.
-func (v *Verifier) readLegacy(
-	ctx context.Context,
-	namespaceID string,
-	taskQueue string,
-	onlyIfLoaded bool,
-) (*persistencespb.VersionedTaskQueueUserData, error) {
-	response, err := v.matchingClient.GetTaskQueueUserData(ctx, &matchingservice.GetTaskQueueUserDataRequest{
-		NamespaceId:                   namespaceID,
-		TaskQueue:                     taskQueue,
-		TaskQueueType:                 enumspb.TASK_QUEUE_TYPE_WORKFLOW,
-		LastKnownEphemeralDataVersion: -1,
-		OnlyIfLoaded:                  onlyIfLoaded,
+func (v *Verifier) readLegacy(ctx context.Context, namespaceID, taskQueue string) (*persistencespb.VersionedTaskQueueUserData, error) {
+	row, err := v.taskManager.GetTaskQueueUserData(ctx, &persistence.GetTaskQueueUserDataRequest{
+		NamespaceID: namespaceID, TaskQueue: taskQueue,
 	})
+	if common.IsNotFoundError(err) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
-	return response.GetUserData(), nil
+	return row.UserData, nil
 }
 
 func sleep(ctx context.Context, duration time.Duration) error {

@@ -661,7 +661,7 @@ message VerifyTaskQueueUserDataMigrationResponse {
   temporal.server.api.enums.v1.TaskQueueUserDataMigrationState state = 1;
   // Migrated fields that differ, e.g. "per_type[1]" or "clock". Set only for a mismatch.
   repeated string differing_fields = 2;
-  // Legacy user data as served by the root partition in Matching.
+  // Legacy user data read from persistence.
   Snapshot legacy = 3;
   // UserData component of the CHASM execution. Unset when the component is missing.
   Snapshot chasm = 4;
