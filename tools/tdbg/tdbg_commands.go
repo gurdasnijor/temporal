@@ -966,6 +966,47 @@ func newAdminTaskQueueCommands(clientFactory ClientFactory) []*cli.Command {
 				return AdminGetTaskQueueUserData(c, clientFactory)
 			},
 		},
+		{
+			Name: "sweep-user-data",
+			Usage: "Check that every legacy task queue user data row of a namespace has equal UserData in CHASM. " +
+				"Rows without migrated data are skipped. Each remaining task queue is loaded through Matching, which " +
+				"populates CHASM when the CHASM write gate is enabled; the command itself never writes to CHASM. " +
+				"Stops and exits nonzero at the first failed comparison",
+			Flags: []cli.Flag{
+				&cli.StringFlag{
+					Name:     FlagNamespace,
+					Usage:    "Namespace name",
+					Required: true,
+				},
+				&cli.IntFlag{
+					Name:  FlagPageSize,
+					Value: 100,
+					Usage: "Legacy rows to read per inventory page",
+				},
+			},
+			Action: func(c *cli.Context) error {
+				return AdminSweepTaskQueueUserData(c, clientFactory)
+			},
+		},
+		{
+			Name:  "verify-user-data-migration",
+			Usage: "Compare one task queue family's legacy user data with its UserData in CHASM",
+			Flags: []cli.Flag{
+				&cli.StringFlag{
+					Name:     FlagNamespace,
+					Usage:    "Namespace name",
+					Required: true,
+				},
+				&cli.StringFlag{
+					Name:     FlagTaskQueue,
+					Usage:    "Task Queue name",
+					Required: true,
+				},
+			},
+			Action: func(c *cli.Context) error {
+				return AdminVerifyTaskQueueUserDataMigration(c, clientFactory)
+			},
+		},
 	}
 }
 
