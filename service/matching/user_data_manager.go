@@ -19,6 +19,7 @@ import (
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	chasmtaskqueuepb "go.temporal.io/server/chasm/lib/taskqueue/gen/taskqueuepb/v1"
+	taskqueuemigration "go.temporal.io/server/chasm/lib/taskqueue/migration"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/common/clock/hybrid_logical_clock"
@@ -48,6 +49,17 @@ const (
 	userDataChasmOutcomeSuccess  = "success"
 	userDataChasmOutcomeNotFound = "not_found"
 	userDataChasmOutcomeError    = "error"
+
+	// userDataReadFromChasmShadow is the read mode that serves legacy user data and compares it with CHASM.
+	userDataReadFromChasmShadow = "shadow"
+
+	userDataChasmShadowMatch           = "match"
+	userDataChasmShadowPayloadMismatch = "payload_mismatch"
+	userDataChasmShadowClockMismatch   = "clock_mismatch"
+	userDataChasmShadowMissing         = "missing"
+	userDataChasmShadowReadError       = "read_error"
+	// The legacy data changed during the CHASM read, so the two snapshots are not comparable.
+	userDataChasmShadowLegacyChanged = "legacy_changed"
 
 	userDataChasmWriteReasonMissing metrics.ReasonString = "missing_user_data"
 	userDataChasmWriteReasonDBNewer metrics.ReasonString = "db_clock_newer"
@@ -118,14 +130,15 @@ type (
 		userDataChanged        chan struct{}
 		userDataState          userDataState
 		// only set if this partition owns user data of its task queue
-		store             persistence.TaskManager
-		config            *taskQueueConfig
-		namespaceRegistry namespace.Registry
-		logger            log.Logger
-		matchingClient    matchingservice.MatchingServiceClient
-		chasmClient       chasmtaskqueuepb.TaskQueueUserDataServiceClient
-		metricsHandler    metrics.Handler
-		goroGroup         goro.Group
+		store              persistence.TaskManager
+		config             *taskQueueConfig
+		namespaceRegistry  namespace.Registry
+		logger             log.Logger
+		matchingClient     matchingservice.MatchingServiceClient
+		chasmClient        chasmtaskqueuepb.TaskQueueUserDataServiceClient
+		metricsHandler     metrics.Handler
+		goroGroup          goro.Group
+		shadowReadInFlight atomic.Bool
 		// userDataReady is fulfilled once versioning data is fetched from the root partition. If this TQ is
 		// the root partition, it is fulfilled as soon as it is fetched from db.
 		userDataReady *future.FutureImpl[struct{}]
@@ -256,6 +269,9 @@ func (m *userDataManagerImpl) loadUserData(ctx context.Context) error {
 	ctx = m.callerInfoContext(ctx)
 	err := m.loadUserDataFromDB(ctx)
 	m.setUserDataState(userDataEnabled, err)
+	if err == nil {
+		m.startShadowRead(ctx)
+	}
 
 	// At this point, it's possible that an old owner has updated user data after we read it.
 	// We should re-read it after a few seconds and then periodically after that to ensure that
@@ -266,6 +282,8 @@ func (m *userDataManagerImpl) loadUserData(ctx context.Context) error {
 		if err = m.refreshUserDataFromDB(ctx); errors.Is(err, errUserDataVersionMismatch) {
 			m.onFatalErr(unloadCauseConflict)
 			return err
+		} else if err == nil {
+			m.startShadowRead(ctx)
 		}
 		util.InterruptibleSleep(ctx, backoff.Jitter(m.config.GetUserDataRefresh(), 0.2))
 	}
@@ -640,6 +658,66 @@ func (m *userDataManagerImpl) seedUserDataToChasmLocked(
 		Clock:           data.GetClock(),
 		ExpectedVersion: chasmUserData.GetVersion(),
 	}, reason)
+}
+
+// Skip overlapping comparisons so History latency cannot delay a legacy refresh or queue more reads.
+func (m *userDataManagerImpl) startShadowRead(ctx context.Context) {
+	if m.chasmClient == nil || m.config.ShadowReadUserDataFromChasm == nil || !m.config.ShadowReadUserDataFromChasm() {
+		return
+	}
+	legacy, _, err := m.GetUserData()
+	if err != nil || !m.shadowReadInFlight.CompareAndSwap(false, true) {
+		return
+	}
+
+	m.goroGroup.Go(func(context.Context) error {
+		defer m.shadowReadInFlight.Store(false)
+		m.shadowReadUserDataFromChasm(ctx, legacy)
+		return nil
+	})
+}
+
+func (m *userDataManagerImpl) shadowReadUserDataFromChasm(ctx context.Context, legacy *persistencespb.VersionedTaskQueueUserData) {
+	ctx, cancel := context.WithTimeout(ctx, ioTimeout)
+	defer cancel()
+	snapshot, err := m.chasmClient.GetTaskQueueUserData(ctx, &chasmtaskqueuepb.GetTaskQueueUserDataRequest{
+		NamespaceId: m.partition.NamespaceId(),
+		TaskQueue:   m.partition.TaskQueue().Name(),
+	})
+	if common.IsNotFoundError(err) {
+		snapshot, err = nil, nil
+	}
+
+	outcome := userDataChasmShadowMatch
+	var differingFields []string
+	if err != nil {
+		outcome = userDataChasmShadowReadError
+		m.logger.Warn("failed to shadow read task queue user data from CHASM", tag.Error(err))
+	} else if current, _, currentErr := m.GetUserData(); currentErr != nil || current.GetVersion() != legacy.GetVersion() {
+		outcome = userDataChasmShadowLegacyChanged
+	} else if snapshot == nil {
+		if taskqueuemigration.HasMigratedData(legacy.GetData()) {
+			outcome = userDataChasmShadowMissing
+		}
+	} else {
+		differingFields = taskqueuemigration.DifferingFields(legacy.GetData(), snapshot)
+		if taskqueuemigration.OnlyClockDiffers(differingFields) {
+			outcome = userDataChasmShadowClockMismatch
+		} else if len(differingFields) > 0 {
+			outcome = userDataChasmShadowPayloadMismatch
+		}
+	}
+
+	switch outcome {
+	case userDataChasmShadowMissing, userDataChasmShadowClockMismatch, userDataChasmShadowPayloadMismatch:
+		m.logger.Warn("task queue user data in CHASM differs from db",
+			tag.String("outcome", outcome),
+			tag.Strings("differing-fields", differingFields),
+			tag.UserDataVersion(legacy.GetVersion()),
+		)
+	default:
+	}
+	metrics.TaskQueueUserDataChasmShadowReadOutcomes.With(m.metricsHandler).Record(1, metrics.OutcomeTag(outcome))
 }
 
 func (m *userDataManagerImpl) readUserDataFromChasm(ctx context.Context) (*chasmtaskqueuepb.GetTaskQueueUserDataResponse, error) {
