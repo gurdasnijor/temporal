@@ -2,6 +2,7 @@ package matching
 
 import (
 	"go.temporal.io/server/chasm"
+	chasmtaskqueue "go.temporal.io/server/chasm/lib/taskqueue"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/config"
@@ -30,6 +31,7 @@ import (
 
 var Module = fx.Options(
 	resource.Module,
+	chasmtaskqueue.MatchingModule,
 	workerdeployment.Module,
 	fx.Provide(ConfigProvider),
 	fx.Provide(PersistenceRateLimitingParamsProvider),
