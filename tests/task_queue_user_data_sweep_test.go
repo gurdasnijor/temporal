@@ -14,6 +14,9 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/adminservice/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
+	"go.temporal.io/server/api/matchingservice/v1"
+	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
+	chasmtaskqueuepb "go.temporal.io/server/chasm/lib/taskqueue/gen/taskqueuepb/v1"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/testvars"
@@ -264,4 +267,29 @@ func TestTaskQueueUserDataVerifyMigrationRejectsPartitionName(t *testing.T) {
 		Namespace: env.Namespace().String(), TaskQueue: "/_sys/" + testvars.New(t).TaskQueue().GetName() + "/1",
 	})
 	require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
+}
+
+func unloadTaskQueueUserData(t *testing.T, env *testcore.TestEnv, taskQueue string) {
+	t.Helper()
+	_, err := env.GetTestCluster().MatchingClient().ForceUnloadTaskQueuePartition(testcore.NewContext(t.Context()), &matchingservice.ForceUnloadTaskQueuePartitionRequest{
+		NamespaceId:        env.NamespaceID().String(),
+		TaskQueuePartition: &taskqueuespb.TaskQueuePartition{TaskQueue: taskQueue, TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW},
+	})
+	require.NoError(t, err)
+}
+
+func updateTaskQueueFairnessState(t *testing.T, env *testcore.TestEnv, taskQueue string, state enumsspb.FairnessState) {
+	t.Helper()
+	_, err := env.GetTestCluster().MatchingClient().UpdateFairnessState(testcore.NewContext(t.Context()), &matchingservice.UpdateFairnessStateRequest{
+		NamespaceId: env.NamespaceID().String(), TaskQueue: taskQueue,
+		TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW, FairnessState: state,
+	})
+	require.NoError(t, err)
+}
+
+func readTaskQueueUserDataFromChasm(t *testing.T, env *testcore.TestEnv, taskQueue string) *chasmtaskqueuepb.GetTaskQueueUserDataResponse {
+	t.Helper()
+	snapshot, err := env.GetTestCluster().TaskQueueUserDataClient().GetTaskQueueUserData(testcore.NewContext(t.Context()), taskQueueUserDataSnapshotRequest(env, taskQueue))
+	require.NoError(t, err)
+	return snapshot
 }
