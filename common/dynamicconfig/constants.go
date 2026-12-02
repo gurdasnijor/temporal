@@ -1480,6 +1480,12 @@ This can help reduce effects of task queue movement.`,
 		false,
 		`Mirror root task queue user data from the legacy table to CHASM.`,
 	)
+	MatchingTaskQueueUserDataReadFromChasm = NewTaskQueueStringSetting(
+		"matching.taskQueueUserData.readFromChasm",
+		"legacy",
+		`Read mode for root task queue user data. "legacy" serves the legacy table without reading CHASM.
+"shadow" also serves the legacy table and starts a comparison with CHASM after a successful load or refresh when no comparison is in flight.`,
+	)
 	MatchingEphemeralDataUpdateInterval = NewTaskQueueDurationSetting(
 		"matching.ephemeralDataUpdateInterval",
 		5*time.Second,

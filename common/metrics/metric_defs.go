@@ -1575,6 +1575,10 @@ var (
 		"task_queue_user_data_chasm_read_outcomes",
 		WithDescription("The number of CHASM task queue user data read outcomes from Matching."),
 	)
+	TaskQueueUserDataChasmShadowReadOutcomes = NewCounterDef(
+		"task_queue_user_data_chasm_shadow_read_outcomes",
+		WithDescription("The number of comparisons of legacy task queue user data with CHASM in shadow read mode, tagged by outcome."),
+	)
 	TaskQueueUserDataChasmWriteOutcomes = NewCounterDef(
 		"task_queue_user_data_chasm_write_outcomes",
 		WithDescription("The number of CHASM task queue user data write outcomes from Matching, tagged by reason."),

@@ -83,6 +83,7 @@ type (
 		GetUserDataLongPollTimeout               dynamicconfig.DurationPropertyFn
 		GetUserDataRefresh                       dynamicconfig.DurationPropertyFn
 		WriteUserDataToChasm                     dynamicconfig.BoolPropertyFnWithNamespaceFilter
+		ReadUserDataFromChasm                    dynamicconfig.StringPropertyFnWithTaskQueueFilter
 		EphemeralDataUpdateInterval              dynamicconfig.DurationPropertyFnWithTaskQueueFilter
 		BacklogMetricsEmitInterval               dynamicconfig.DurationPropertyFnWithTaskQueueFilter
 		PriorityBacklogForwarding                dynamicconfig.BoolPropertyFnWithTaskQueueFilter
@@ -189,12 +190,13 @@ type (
 		PriorityLevels                 priorityKey
 		DefaultPriorityKey             priorityKey
 
-		GetUserDataLongPollTimeout dynamicconfig.DurationPropertyFn
-		GetUserDataMinWaitTime     time.Duration
-		GetUserDataReturnBudget    time.Duration
-		GetUserDataInitialRefresh  time.Duration
-		GetUserDataRefresh         dynamicconfig.DurationPropertyFn
-		WriteUserDataToChasm       func() bool
+		GetUserDataLongPollTimeout  dynamicconfig.DurationPropertyFn
+		GetUserDataMinWaitTime      time.Duration
+		GetUserDataReturnBudget     time.Duration
+		GetUserDataInitialRefresh   time.Duration
+		GetUserDataRefresh          dynamicconfig.DurationPropertyFn
+		WriteUserDataToChasm        func() bool
+		ShadowReadUserDataFromChasm func() bool
 
 		// taskWriter configuration
 		OutstandingTaskAppendsThreshold func() int
@@ -350,6 +352,7 @@ func NewConfig(
 		GetUserDataLongPollTimeout:               dynamicconfig.MatchingGetUserDataLongPollTimeout.Get(dc), // Use -10 seconds so that we send back empty response instead of timeout
 		GetUserDataRefresh:                       dynamicconfig.MatchingGetUserDataRefresh.Get(dc),
 		WriteUserDataToChasm:                     dynamicconfig.MatchingTaskQueueUserDataWriteToChasm.Get(dc),
+		ReadUserDataFromChasm:                    dynamicconfig.MatchingTaskQueueUserDataReadFromChasm.Get(dc),
 		EphemeralDataUpdateInterval:              dynamicconfig.MatchingEphemeralDataUpdateInterval.Get(dc),
 		BacklogMetricsEmitInterval:               dynamicconfig.MatchingBacklogMetricsEmitInterval.Get(dc),
 		PriorityBacklogForwarding:                dynamicconfig.MatchingPriorityBacklogForwarding.Get(dc),
@@ -490,6 +493,9 @@ func newTaskQueueConfig(tq *tqid.TaskQueue, config *Config, ns namespace.Name) *
 		GetUserDataRefresh:         config.GetUserDataRefresh,
 		WriteUserDataToChasm: func() bool {
 			return config.WriteUserDataToChasm(ns.String())
+		},
+		ShadowReadUserDataFromChasm: func() bool {
+			return config.ReadUserDataFromChasm(ns.String(), taskQueueName, taskType) == userDataReadFromChasmShadow
 		},
 		OutstandingTaskAppendsThreshold: func() int {
 			return config.OutstandingTaskAppendsThreshold(ns.String(), taskQueueName, taskType)
